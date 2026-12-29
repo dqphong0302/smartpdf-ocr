@@ -78,7 +78,7 @@ def get_llm_config() -> tuple[str, str, str]:
         os.getenv("SMART_PDF_GPT_MODEL")
         or os.getenv("TRANSLATION_MODEL")
         or os.getenv("GPT_MODEL")
-        or "gpt-luna"
+        or "image-vision"
     )
     if not api_key:
         logger.warning("OPENAI_API_KEY is not set. 9router authentication might fail.")
@@ -162,6 +162,10 @@ class DomainGlossaryManager:
             self._cache[profile].update(normalized)
         else:
             self._cache[profile] = normalized
+        if profile.startswith("book_"):
+            book_keys = [k for k in self._cache if k.startswith("book_")]
+            for stale_key in book_keys[:-20]:
+                self._cache.pop(stale_key, None)
         logger.info("Registered glossary '%s' with %d terms", profile, len(normalized))
 
     def get_matching_terms(
@@ -281,7 +285,22 @@ class DomainGlossaryManager:
 
             raw_text = resp.text.strip()
             content = ""
-            if "data:" in raw_text:
+
+            # 1. First try standard JSON parsing (stripping trailing 'data: [DONE]')
+            try:
+                clean_json = raw_text.split("data: [DONE]")[0].strip()
+                data = json.loads(clean_json)
+                if isinstance(data, dict) and "choices" in data and data["choices"]:
+                    choice = data["choices"][0]
+                    if "message" in choice and "content" in choice["message"]:
+                        content = choice["message"]["content"].strip()
+                    elif "delta" in choice and "content" in choice["delta"]:
+                        content = choice["delta"]["content"].strip()
+            except Exception:
+                pass
+
+            # 2. Fallback to SSE stream if content is still empty
+            if not content and raw_text.startswith("data:"):
                 for line in raw_text.splitlines():
                     line = line.strip()
                     if line.startswith("data:"):
@@ -293,8 +312,6 @@ class DomainGlossaryManager:
                             content += chunk.get("choices", [{}])[0].get("delta", {}).get("content", "")
                         except Exception:
                             continue
-            else:
-                content = resp.json()["choices"][0]["message"]["content"]
 
             parsed = _clean_and_parse_json(content)
             extracted = parsed.get("glossary", {})
@@ -399,7 +416,12 @@ async def translate_text_blocks(
         return []
 
     base_url, api_key, default_model = get_llm_config()
-    model = custom_model or default_model
+    primary_model = custom_model or default_model
+    fallback_model = os.getenv("SMART_PDF_FALLBACK_MODEL", "model-chinh")
+
+    models_to_try = [primary_model]
+    if fallback_model and fallback_model != primary_model:
+        models_to_try.append(fallback_model)
 
     # Combine text for dynamic glossary scan
     combined_source = " \n ".join(b.get("text", "") for b in blocks)
@@ -437,7 +459,7 @@ async def translate_text_blocks(
     user_payload = json.dumps({"blocks": items_to_send}, ensure_ascii=False)
 
     payload = {
-        "model": model,
+        "model": primary_model,
         "max_tokens": 4096,
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -451,7 +473,7 @@ async def translate_text_blocks(
     }
 
     timeout = httpx.Timeout(120.0, connect=20.0, read=120.0, write=30.0)
-    retries = 3
+    retries = max(3, len(models_to_try))
 
     close_client = False
     if client is None:
@@ -460,15 +482,35 @@ async def translate_text_blocks(
 
     try:
         for attempt in range(retries):
+            # Select model: primary first, fallback model on retry
+            current_model = models_to_try[min(attempt, len(models_to_try) - 1)]
+            payload["model"] = current_model
+
             try:
+                if attempt > 0 and current_model != models_to_try[0]:
+                    logger.info("Retrying translation with fallback model '%s' (attempt %d)...", current_model, attempt + 1)
+
                 resp = await client.post(f"{base_url}/chat/completions", json=payload, headers=headers)
                 resp.raise_for_status()
 
                 raw_text = resp.text.strip()
                 content = ""
 
-                # Handle Server-Sent Events (SSE) data stream from 9router
-                if "data:" in raw_text:
+                # 1. First try standard JSON parsing (stripping any trailing 'data: [DONE]')
+                try:
+                    clean_json = raw_text.split("data: [DONE]")[0].strip()
+                    data = json.loads(clean_json)
+                    if isinstance(data, dict) and "choices" in data and data["choices"]:
+                        choice = data["choices"][0]
+                        if "message" in choice and "content" in choice["message"]:
+                            content = choice["message"]["content"].strip()
+                        elif "delta" in choice and "content" in choice["delta"]:
+                            content = choice["delta"]["content"].strip()
+                except Exception:
+                    pass
+
+                # 2. Fallback to Server-Sent Events (SSE) data stream if content is still empty
+                if not content and raw_text.startswith("data:"):
                     for line in raw_text.splitlines():
                         line = line.strip()
                         if line.startswith("data:"):
@@ -481,12 +523,12 @@ async def translate_text_blocks(
                                 content += delta.get("content", "")
                             except Exception:
                                 continue
-                else:
-                    data = resp.json()
-                    content = data["choices"][0]["message"]["content"].strip()
 
                 parsed = _clean_and_parse_json(content)
                 translations_map = {item["id"]: item["text"] for item in parsed.get("translations", []) if "id" in item and "text" in item}
+
+                if not translations_map:
+                    raise ValueError(f"Model '{current_model}' returned empty translations or unparseable JSON")
 
                 results = []
                 for i, b in enumerate(blocks):
@@ -494,11 +536,11 @@ async def translate_text_blocks(
                 return results
 
             except Exception as e:
-                logger.warning("Translation attempt %d failed: %s", attempt + 1, e)
+                logger.warning("Translation attempt %d with '%s' failed: %s", attempt + 1, current_model, e)
                 if attempt == retries - 1:
                     logger.error("All translation retries failed for blocks. Falling back to original text.")
                     return [b["text"] for b in blocks]
-                await asyncio.sleep(1.5 * (attempt + 1))
+                await asyncio.sleep(1.0 * (attempt + 1))
 
         return [b["text"] for b in blocks]
     finally:
@@ -849,6 +891,14 @@ async def translate_pdf_book(
 
                     image_rects = _get_page_image_rects(new_page)
                     blocks = _extract_and_sort_translatable_blocks(src_page)
+                    if blocks and (src_page.rect.x0 != 0 or src_page.rect.y0 != 0):
+                        dx, dy = -src_page.rect.x0, -src_page.rect.y0
+                        for b in blocks:
+                            b["rect"] = b["rect"] + (dx, dy, dx, dy)
+                            b["x0"] += dx
+                            b["y0"] += dy
+                            b["x1"] += dx
+                            b["y1"] += dy
 
                     if blocks:
                         translated_texts = await translate_text_blocks(

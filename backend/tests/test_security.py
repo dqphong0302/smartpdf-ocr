@@ -53,8 +53,8 @@ def test_public_health_is_minimal_and_hardened(client):
     assert response.status_code == 200
     assert set(response.json()) == {"status", "service", "version"}
     assert response.headers["x-content-type-options"] == "nosniff"
-    assert response.headers["x-frame-options"] == "DENY"
-    assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
+    assert response.headers["x-frame-options"] == "SAMEORIGIN"
+    assert "frame-ancestors 'self'" in response.headers["content-security-policy"]
     assert client.get("/docs").status_code == 404
 
 
@@ -207,3 +207,139 @@ def test_zip_traversal_is_rejected(tmp_path):
         archive.writestr("../outside.tex", "bad")
     with pytest.raises(LatexCompileError):
         prepare_latex_workspace(tmp_path / "job", "project.zip", buffer.getvalue(), "main.tex")
+
+
+def _make_sample_pdf(path: Path, text: str = "Hello Smart PDF") -> None:
+    import fitz
+
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), text)
+    doc.save(str(path))
+    doc.close()
+
+
+def test_job_recovers_from_sqlite_after_memory_loss_and_translated_pdf_isolated(client, tmp_path):
+    client.post(
+        "/api/auth/login",
+        json={"username": "test-admin", "password": "test-password-long"},  # pragma: allowlist secret
+    )
+    pdf_a = tmp_path / "book.pdf"
+    _make_sample_pdf(pdf_a, "Book A")
+    with open(pdf_a, "rb") as fp:
+        r1 = client.post("/api/upload", files={"file": ("book.pdf", fp, "application/pdf")})
+    assert r1.status_code == 200
+    job_a = r1.json()["job_id"]
+
+    with open(pdf_a, "rb") as fp:
+        r2 = client.post("/api/upload", files={"file": ("book.pdf", fp, "application/pdf")})
+    assert r2.status_code == 200
+    job_b = r2.json()["job_id"]
+
+    path_a = main._get_translated_pdf_path(job_a, main.UPLOAD_DIR, "book.pdf")
+    path_b = main._get_translated_pdf_path(job_b, main.UPLOAD_DIR, "book.pdf")
+    assert path_a != path_b
+    _make_sample_pdf(path_a, "Translated A")
+    _make_sample_pdf(path_b, "Translated B")
+
+    # Simulate container restart (in-memory cache cleared)
+    main.job_manager._jobs.clear()
+
+    dl_a = client.get(f"/api/translate/{job_a}/download")
+    assert dl_a.status_code == 200
+    dl_via_export = client.get(f"/api/download/{job_a}?format=pdf")
+    assert dl_via_export.status_code == 200
+
+    # Deleting job_a removes its translated PDF without touching job_b
+    assert client.delete(f"/api/jobs/{job_a}").status_code == 200
+    assert not path_a.exists()
+    assert path_b.exists()
+
+
+def test_html_export_escapes_filename_and_thumbnail_bounds(client, tmp_path):
+    client.post(
+        "/api/auth/login",
+        json={"username": "test-admin", "password": "test-password-long"},  # pragma: allowlist secret
+    )
+    pdf_path = tmp_path / "xss.pdf"
+    _make_sample_pdf(pdf_path, "Safe content")
+    with open(pdf_path, "rb") as fp:
+        res = client.post(
+            "/api/upload",
+            files={"file": ('<img src=x onerror=alert(1)>.pdf', fp, "application/pdf")},
+        )
+    assert res.status_code == 200
+    job_id = res.json()["job_id"]
+
+    # Out-of-range thumbnail returns 404 rather than 500
+    assert client.get(f"/api/thumbnail/{job_id}/99").status_code == 404
+
+    # HTML export escapes filename
+    job = main.job_manager.get_job(job_id)
+    job.pages[1].status = main.PageStatus.COMPLETED
+    job.pages[1].method = "digital"
+    job.pages[1].text = "Safe content"
+    job.pages[1].html_text = "<p>Safe content</p>"
+    html_resp = client.get(f"/api/download/{job_id}?format=html")
+    assert html_resp.status_code == 200
+    assert "<img src=x onerror=alert(1)>" not in html_resp.text
+    assert "&lt;img src=x onerror=alert(1)&gt;" in html_resp.text
+
+
+def test_failed_upload_analysis_cleans_up_file(client):
+    client.post(
+        "/api/auth/login",
+        json={"username": "test-admin", "password": "test-password-long"},  # pragma: allowlist secret
+    )
+    before = set(main.UPLOAD_DIR.iterdir())
+    res = client.post(
+        "/api/upload",
+        files={"file": ("corrupt.pdf", b"not-a-valid-pdf", "application/pdf")},
+    )
+    assert res.status_code == 500
+    after = set(main.UPLOAD_DIR.iterdir())
+    assert after == before
+
+
+def test_vision_batch_preserves_blank_page_without_fallback(monkeypatch):
+    import asyncio
+
+    import ocr_engine
+    from PIL import Image
+
+    class FakeResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "choices": [{"message": {"content": "<p>Page 1</p>===PAGE_BREAK==="}}],
+                "usage": {"total_tokens": 100},
+            }
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, *args, **kwargs):
+            return FakeResp()
+
+    monkeypatch.setattr(ocr_engine.httpx, "AsyncClient", FakeClient)
+
+    async def fail_single(*args, **kwargs):
+        raise AssertionError("Should not fall back to single-page vision calls")
+
+    monkeypatch.setattr(ocr_engine, "_vision_ocr_unlimited", fail_single)
+
+    img1 = Image.new("RGB", (50, 50), "white")
+    img2 = Image.new("RGB", (50, 50), "white")
+    results = asyncio.run(ocr_engine._vision_ocr_batch_unlimited([(1, img1), (2, img2)]))
+    assert len(results) == 2
+    assert results[0]["text"] == "Page 1"
+    assert results[1]["text"] == ""

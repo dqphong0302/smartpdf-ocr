@@ -222,14 +222,20 @@ def extract_page_markdown(filepath: str, page_num: int) -> str | None:
 def get_page_thumbnail(filepath: str, page_num: int, width: int = 200) -> bytes:
     """Get a thumbnail of a PDF page as PNG bytes."""
     doc = fitz.open(filepath)
-    page = doc[page_num - 1]
-    # Scale to desired width
-    scale = width / page.rect.width
-    mat = fitz.Matrix(scale, scale)
-    pix = page.get_pixmap(matrix=mat)
-    png_bytes = pix.tobytes("png")
-    doc.close()
-    return png_bytes
+    try:
+        if page_num < 1 or page_num > len(doc):
+            raise ValueError(f"Page {page_num} out of range (1..{len(doc)})")
+        page = doc[page_num - 1]
+        page_width = page.rect.width
+        if page_width <= 0:
+            raise ValueError(f"Page {page_num} has invalid width {page_width}")
+        # Scale to desired width
+        scale = width / page_width
+        mat = fitz.Matrix(scale, scale)
+        pix = page.get_pixmap(matrix=mat)
+        return pix.tobytes("png")
+    finally:
+        doc.close()
 
 
 def extract_page_images(filepath: str, page_num: int, output_dir: str) -> list[str]:

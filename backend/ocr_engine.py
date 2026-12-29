@@ -299,12 +299,12 @@ async def _vision_ocr_batch_unlimited(images: list[tuple[int, Image.Image]]) -> 
         full_output = data["choices"][0]["message"]["content"].strip()
         elapsed = time.time() - start
 
-        # Split by page break marker
-        parts = full_output.split("===PAGE_BREAK===")
-        parts = [sanitize_ocr_html(_strip_code_block(p.strip())) for p in parts if p.strip()]
+        # Split by page break marker (preserve blank pages if marker count matches)
+        raw_parts = full_output.split("===PAGE_BREAK===")
+        parts = [sanitize_ocr_html(_strip_code_block(p.strip())) for p in raw_parts]
 
-        # If splitting didn't produce the right count, fallback
-        if len(parts) != len(images):
+        # If splitting didn't produce the right count or everything is empty, fallback
+        if len(parts) != len(images) or not any(parts):
             results = []
             for _, image in images:
                 r = await _vision_ocr_unlimited(image)
