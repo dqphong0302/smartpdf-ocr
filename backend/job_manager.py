@@ -1,4 +1,5 @@
 """Job Manager — In-memory cache + SQLite persistence with WebSocket broadcast."""
+import json
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -9,6 +10,7 @@ from database import (
     init_db,
     list_jobs_from_db,
     load_job_dict,
+    load_job_record,
     save_job,
     save_page_result,
 )
@@ -143,8 +145,51 @@ class JobManager:
         return job
 
     def get_job(self, job_id: str) -> Job | None:
-        """Get from in-memory cache (active jobs only)."""
-        return self._jobs.get(job_id)
+        """Get from in-memory cache, falling back to SQLite after restart."""
+        job = self._jobs.get(job_id)
+        if job:
+            return job
+        loaded = load_job_record(job_id)
+        if not loaded:
+            return None
+        row, page_rows = loaded
+        try:
+            status = JobStatus(row["status"])
+        except ValueError:
+            status = JobStatus.FAILED
+        pages = {}
+        for p in page_rows:
+            try:
+                p_status = PageStatus(p["status"])
+            except ValueError:
+                p_status = PageStatus.PENDING
+            pages[p["page_num"]] = PageResult(
+                page_num=p["page_num"],
+                status=p_status,
+                classification=p["classification"] or "",
+                method=p["method"],
+                text=p["text"] or "",
+                html_text=p["html_text"] or "",
+                confidence=p["confidence"] or 0.0,
+                time_taken=p["time_taken"] or 0.0,
+                error=p["error"],
+            )
+        selected = json.loads(row["selected_pages"]) if row["selected_pages"] else []
+        job = Job(
+            job_id=row["job_id"],
+            filename=row["filename"],
+            filepath=row["filepath"],
+            status=status,
+            total_pages=row["total_pages"] or 0,
+            selected_pages=selected,
+            pages=pages,
+            created_at=row["created_at"],
+            started_at=row["started_at"],
+            completed_at=row["completed_at"],
+            error=row["error"],
+        )
+        self._jobs[job_id] = job
+        return job
 
     def get_job_dict(self, job_id: str, include_text: bool = False) -> dict | None:
         """Get job as dict — tries in-memory first, falls back to SQLite."""
@@ -185,16 +230,17 @@ class JobManager:
             self._websockets[job_id] = [w for w in self._websockets[job_id] if w != ws]
 
     async def broadcast(self, job_id: str, data: dict):
-        if job_id not in self._websockets:
+        sockets = list(self._websockets.get(job_id, ()))
+        if not sockets:
             return
         dead = []
-        for ws in self._websockets[job_id]:
+        for ws in sockets:
             try:
                 await ws.send_json(data)
             except Exception:
                 dead.append(ws)
-        for ws in dead:
-            self._websockets[job_id].remove(ws)
+        if dead and job_id in self._websockets:
+            self._websockets[job_id] = [w for w in self._websockets[job_id] if w not in dead]
 
     async def update_page(self, job_id: str, page_num: int, **kwargs):
         job = self._jobs.get(job_id)
@@ -217,8 +263,11 @@ class JobManager:
         if not job:
             return
         job.status = status
-        if status == JobStatus.PROCESSING and not job.started_at:
-            job.started_at = time.time()
+        if status == JobStatus.PROCESSING:
+            job.completed_at = None
+            job.error = None
+            if not job.started_at:
+                job.started_at = time.time()
         if status in (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.INTERRUPTED):
             job.completed_at = time.time()
         # Persist to SQLite

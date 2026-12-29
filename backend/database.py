@@ -339,10 +339,15 @@ def save_job(job) -> None:
     """Save or update a job (from dataclass) to the database."""
     conn = _get_conn()
     conn.execute("""
-        INSERT OR REPLACE INTO jobs
+        INSERT INTO jobs
             (job_id, filename, filepath, status, total_pages, selected_pages,
              created_at, started_at, completed_at, error)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(job_id) DO UPDATE SET
+            filename=excluded.filename, filepath=excluded.filepath, status=excluded.status,
+            total_pages=excluded.total_pages, selected_pages=excluded.selected_pages,
+            created_at=excluded.created_at, started_at=excluded.started_at,
+            completed_at=excluded.completed_at, error=excluded.error
     """, (
         job.job_id, job.filename, job.filepath, job.status.value,
         job.total_pages, json.dumps(job.selected_pages),
@@ -367,6 +372,20 @@ def save_page_result(job_id: str, page) -> None:
     ))
     conn.commit()
     conn.close()
+
+
+def load_job_record(job_id: str) -> tuple[dict, list[dict]] | None:
+    """Load raw job row and page_results rows from SQLite for Job reconstruction."""
+    conn = _get_conn()
+    row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+    if not row:
+        conn.close()
+        return None
+    page_rows = conn.execute(
+        "SELECT * FROM page_results WHERE job_id = ? ORDER BY page_num", (job_id,)
+    ).fetchall()
+    conn.close()
+    return dict(row), [dict(p) for p in page_rows]
 
 
 def load_job_dict(job_id: str, include_text: bool = False) -> dict | None:
@@ -490,7 +509,7 @@ def list_jobs_from_db() -> list[dict]:
 def delete_job_from_db(job_id: str) -> bool:
     """Delete a job and its page results."""
     conn = _get_conn()
-    row = conn.execute("SELECT filepath FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+    row = conn.execute("SELECT filepath, filename FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
     if not row:
         conn.close()
         return False
@@ -500,8 +519,9 @@ def delete_job_from_db(job_id: str) -> bool:
     conn.commit()
     conn.close()
 
-    # Clean up file and extracted images
+    # Clean up file, translated PDF, and extracted images
     filepath = row["filepath"]
+    filename = row["filename"]
     if filepath and os.path.exists(filepath):
         try:
             os.remove(filepath)
@@ -509,6 +529,14 @@ def delete_job_from_db(job_id: str) -> bool:
             pass
 
     upload_dir = Path(os.getenv("UPLOAD_DIR", "uploads"))
+    if filename:
+        translated_path = (Path(filepath).parent if filepath else upload_dir) / f"translated_{job_id}_{filename}"
+        if translated_path.exists():
+            try:
+                os.remove(translated_path)
+            except OSError:
+                pass
+
     img_dir = upload_dir / "extracted_images" / job_id
     if img_dir.exists():
         shutil.rmtree(img_dir, ignore_errors=True)
@@ -521,7 +549,7 @@ def cleanup_expired_jobs(max_age_days: int = 7) -> dict:
     cutoff = time.time() - (max_age_days * 86400)
     conn = _get_conn()
     rows = conn.execute(
-        "SELECT job_id, filepath FROM jobs WHERE created_at < ?", (cutoff,)
+        "SELECT job_id, filepath, filename FROM jobs WHERE created_at < ?", (cutoff,)
     ).fetchall()
 
     deleted = 0
@@ -532,6 +560,7 @@ def cleanup_expired_jobs(max_age_days: int = 7) -> dict:
     for row in rows:
         job_id = row["job_id"]
         filepath = row["filepath"]
+        filename = row["filename"]
 
         # Delete from DB
         conn.execute("DELETE FROM page_results WHERE job_id = ?", (job_id,))
@@ -546,6 +575,18 @@ def cleanup_expired_jobs(max_age_days: int = 7) -> dict:
                 bytes_freed += fsize
             except OSError:
                 pass
+
+        # Delete job-scoped translated PDF
+        if filename:
+            translated_path = (Path(filepath).parent if filepath else upload_dir) / f"translated_{job_id}_{filename}"
+            if translated_path.exists():
+                try:
+                    fsize = os.path.getsize(translated_path)
+                    os.remove(translated_path)
+                    files_removed += 1
+                    bytes_freed += fsize
+                except OSError:
+                    pass
 
         # Delete extracted images directory
         img_dir = upload_dir / "extracted_images" / job_id

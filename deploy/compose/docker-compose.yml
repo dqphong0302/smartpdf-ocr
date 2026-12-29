@@ -1,0 +1,48 @@
+# Live copy of /opt/smart-pdf/docker-compose.yml on CT 201 (synced 2026-11-16).
+services:
+  smart-pdf:
+    image: ai-proxy-smart-pdf:bugfix-20261116T024513Z
+    container_name: smart-pdf
+    restart: unless-stopped
+    mem_limit: 1024m
+    oom_score_adj: 300
+    env_file: .env
+    environment:
+      PORT: "8788"
+      DATABASE_PATH: "/data/ocr_history.db"
+      UPLOAD_DIR: "/data/uploads"
+      TESSERACT_LANG: "eng+vie"
+      CONFIDENCE_THRESHOLD: "80"
+      MAX_UPLOAD_SIZE_MB: "100"
+      MAX_CONCURRENT_JOBS: "2"
+      MAX_TESSERACT_WORKERS: "2"
+      PARALLEL_BATCHES: "4"
+      BATCH_SIZE: "4"
+      JOB_MAX_AGE_DAYS: "7"
+      ENABLE_API_DOCS: "true"
+      LATEX_COMPILE_ENABLED: "false"
+      SMART_PDF_ADMIN_USER: ${SMART_PDF_ADMIN_USER:-admin}
+      SMART_PDF_ADMIN_PASSWORD: ${SMART_PDF_ADMIN_PASSWORD}
+      OCR_API_KEY: ${SMART_PDF_API_KEY:?set it in .env}
+      OPENAI_BASE_URL: ${NINE_ROUTER_BASE_URL:-https://9router.phongdang.io.vn/v1}
+      OPENAI_API_KEY: ${NINE_ROUTER_API_KEY}
+      VISION_MODEL: ${SMART_PDF_VISION_MODEL:-image-vision}
+      SMART_PDF_GPT_MODEL: ${SMART_PDF_GPT_MODEL:-gpt-luna}
+      TRANSLATION_MODEL: ${SMART_PDF_GPT_MODEL:-gpt-luna}
+      CORS_ORIGINS: "https://smartpdf.phongdang.io.vn,https://ocr.phongdang.io.vn,https://smartocrpdf.phongdang.io.vn,https://ai-proxy.phongdang.io.vn,http://localhost:5173,http://localhost:3000"
+    volumes:
+      - ./data:/data
+    ports:
+      - "127.0.0.1:8788:8788"
+    networks:
+      - ai-proxy_default
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8788/api/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+networks:
+  ai-proxy_default:
+    external: true

@@ -1,5 +1,6 @@
 """Smart PDF — FastAPI Backend."""
 import asyncio
+import html
 import logging
 import os
 import secrets
@@ -11,7 +12,9 @@ from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import client_keys
 from auth import authenticate, init_auth_tables, logout, seed_default_user, validate_session
+from book_translator import get_llm_config, glossary_manager, translate_pdf_book
 from database import (
     cleanup_expired_api_records,
     get_client_quota,
@@ -39,7 +42,6 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from book_translator import get_llm_config, translate_pdf_book, glossary_manager
 from job_manager import Job, JobStatus, PageResult, PageStatus, job_manager
 from latex_compiler import LatexCompileError, compile_latex_project, get_latex_health, prepare_latex_workspace
 from ocr_engine import sanitize_ocr_html, smart_ocr, vision_ocr_batch
@@ -110,6 +112,7 @@ async def lifespan(_app: FastAPI):
     global _draining
     _draining = False
     init_db()
+    client_keys.init_client_keys()
     recovery = reconcile_interrupted_jobs("Service restarted before OCR completed; submit the document again")
     if any(recovery.values()):
         logger.warning("Recovered interrupted jobs after startup: %s", recovery)
@@ -162,6 +165,9 @@ _job_semaphore = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
 _login_attempts: dict[str, deque[float]] = defaultdict(deque)
 LOGIN_WINDOW_SECONDS = 15 * 60
 LOGIN_MAX_ATTEMPTS = 5
+
+
+client_keys.install_client_key_guard(app, lambda: OCR_API_KEY)
 
 
 @app.middleware("http")
@@ -277,6 +283,8 @@ def get_client_device_id(request: Request) -> str:
 
 def get_current_user_role(request: Request) -> str:
     """Check if request has admin session or valid master API key."""
+    if getattr(request.state, "ocr_client_key", None):
+        return "admin"  # Endpoint and job ownership already restricted by application_key_guard.
     token = request.cookies.get("session")
     if token and validate_session(token):
         return "admin"
@@ -371,14 +379,28 @@ async def upload_file(
 
     # Create job
     job = job_manager.create_job(filename=filename, filepath=str(filepath))
+    try:
+        client_keys.attach_job(request, job.job_id)
+    except HTTPException as exc:
+        filepath.unlink(missing_ok=True)
+        job.error = str(exc.detail)
+        await job_manager.update_job_status(job.job_id, JobStatus.FAILED)
+        raise
 
     # Analyze PDF
     await job_manager.update_job_status(job.job_id, JobStatus.ANALYZING)
     try:
-        analysis = analyze_pdf(str(filepath))
+        analysis = await asyncio.to_thread(analyze_pdf, str(filepath))
         if analysis.total_pages > MAX_PDF_PAGES:
             raise ValueError(f"PDF has {analysis.total_pages} pages; maximum is {MAX_PDF_PAGES}")
+        client_keys.reserve_pages(request, job.job_id, analysis.total_pages)
+    except HTTPException as exc:
+        filepath.unlink(missing_ok=True)
+        job.error = str(exc.detail)
+        await job_manager.update_job_status(job.job_id, JobStatus.FAILED)
+        raise
     except Exception as e:
+        filepath.unlink(missing_ok=True)
         job.error = str(e)
         await job_manager.update_job_status(job.job_id, JobStatus.FAILED)
         raise HTTPException(500, f"PDF analysis failed: {e}") from e
@@ -462,12 +484,19 @@ async def start_ocr(
         selected = all_pages
 
     job.selected_pages = selected
+    job.started_at = time.time()
+    job.completed_at = None
+    job.error = None
 
-    # Mark non-selected pages as skipped and persist to DB
+    # Mark non-selected pages as skipped and reset selected pages to pending
     for p_num in all_pages:
         if p_num not in selected:
             job.pages[p_num].status = PageStatus.COMPLETED
             job.pages[p_num].method = "skipped"
+            job_manager.persist_page(job.job_id, p_num)
+        elif p_num in job.pages:
+            job.pages[p_num].status = PageStatus.PENDING
+            job.pages[p_num].error = None
             job_manager.persist_page(job.job_id, p_num)
     # Persist job state (selected_pages) to DB
     job_manager.persist_job(job.job_id)
@@ -563,7 +592,7 @@ async def _process_pages(job: Job, pages: list[int], force_method: str = None, e
     await job_manager.update_job_status(job.job_id, JobStatus.PROCESSING)
 
     # ── Phase 1: Handle digital & tesseract pages (fast, sequential) ──
-    vision_pages = []  # collect (page_num, image) for batched vision processing
+    vision_page_nums = []  # collect page_nums for lazy rendering & batched vision processing
     
     for page_num in pages:
         page_result = job.pages[page_num]
@@ -580,17 +609,19 @@ async def _process_pages(job: Job, pages: list[int], force_method: str = None, e
                 start = _time.time()
 
                 # Try pdf-inspector Markdown extraction first (layout-aware: tables, columns)
-                md = extract_page_markdown(job.filepath, page_num)
+                md = await asyncio.to_thread(extract_page_markdown, job.filepath, page_num)
                 if md:
                     text = md  # store Markdown as the text representation
                     raw_html = mistune.html(md)
                 else:
                     # Fallback: plain PyMuPDF text wrapped in <pre>
-                    text = extract_page_text(job.filepath, page_num)
+                    text = await asyncio.to_thread(extract_page_text, job.filepath, page_num)
                     raw_html = f"<pre>{text}</pre>"
 
                 elapsed = _time.time() - start
-                enriched_html = _enrich_html_with_images(job.job_id, page_num, job.filepath, raw_html, extract_images)
+                enriched_html = await asyncio.to_thread(
+                    _enrich_html_with_images, job.job_id, page_num, job.filepath, raw_html, extract_images
+                )
 
                 await job_manager.update_page(
                     job.job_id,
@@ -606,11 +637,13 @@ async def _process_pages(job: Job, pages: list[int], force_method: str = None, e
 
             # If force_method is tesseract, process individually
             if force_method == "tesseract":
-                image = render_page_to_image(job.filepath, page_num)
+                image = await asyncio.to_thread(render_page_to_image, job.filepath, page_num)
                 result = await smart_ocr(image, classification, force_method="tesseract")
                 
                 raw_html = result.get("html_text", f"<pre>{result['text']}</pre>")
-                enriched_html = _enrich_html_with_images(job.job_id, page_num, job.filepath, raw_html, extract_images)
+                enriched_html = await asyncio.to_thread(
+                    _enrich_html_with_images, job.job_id, page_num, job.filepath, raw_html, extract_images
+                )
                 
                 await job_manager.update_page(
                     job.job_id,
@@ -626,12 +659,14 @@ async def _process_pages(job: Job, pages: list[int], force_method: str = None, e
 
             # For auto/vision: try tesseract first on simple scans
             if classification == "scan_simple" and force_method != "vision":
-                image = render_page_to_image(job.filepath, page_num)
+                image = await asyncio.to_thread(render_page_to_image, job.filepath, page_num)
                 result = await smart_ocr(image, classification, force_method=None)
                 if result["method"] == "tesseract":
                     # Tesseract was good enough
                     raw_html = result.get("html_text", f"<pre>{result['text']}</pre>")
-                    enriched_html = _enrich_html_with_images(job.job_id, page_num, job.filepath, raw_html, extract_images)
+                    enriched_html = await asyncio.to_thread(
+                        _enrich_html_with_images, job.job_id, page_num, job.filepath, raw_html, extract_images
+                    )
                     
                     await job_manager.update_page(
                         job.job_id,
@@ -646,7 +681,9 @@ async def _process_pages(job: Job, pages: list[int], force_method: str = None, e
                     continue
                 # If smart_ocr fell back to vision, it already did the API call
                 raw_html = result.get("html_text", f"<pre>{result['text']}</pre>")
-                enriched_html = _enrich_html_with_images(job.job_id, page_num, job.filepath, raw_html, extract_images)
+                enriched_html = await asyncio.to_thread(
+                    _enrich_html_with_images, job.job_id, page_num, job.filepath, raw_html, extract_images
+                )
                 
                 await job_manager.update_page(
                     job.job_id,
@@ -660,9 +697,8 @@ async def _process_pages(job: Job, pages: list[int], force_method: str = None, e
                 )
                 continue
 
-            # Vision-destined pages: render image and collect for parallel batching
-            image = render_page_to_image(job.filepath, page_num)
-            vision_pages.append((page_num, image))
+            # Vision-destined pages: defer image rendering until batch execution
+            vision_page_nums.append(page_num)
 
         except Exception as e:
             await job_manager.update_page(
@@ -673,26 +709,32 @@ async def _process_pages(job: Job, pages: list[int], force_method: str = None, e
             )
 
     # ── Phase 2: Parallel vision batch processing ──
-    if vision_pages:
+    if vision_page_nums:
         # Split into batches of BATCH_SIZE pages each
         batches = [
-            vision_pages[i:i + BATCH_SIZE]
-            for i in range(0, len(vision_pages), BATCH_SIZE)
+            vision_page_nums[i:i + BATCH_SIZE]
+            for i in range(0, len(vision_page_nums), BATCH_SIZE)
         ]
 
         logger.info(
-            f"Job {job.job_id}: {len(vision_pages)} vision pages → "
+            f"Job {job.job_id}: {len(vision_page_nums)} vision pages → "
             f"{len(batches)} batches (size={BATCH_SIZE}), "
             f"parallel={PARALLEL_BATCHES}"
         )
 
-        async def _run_batch(batch):
-            """Process a single vision batch and update page results."""
+        async def _run_batch(batch_page_nums):
+            """Render and process a single vision batch, then update page results."""
             try:
+                batch = [
+                    (pn, await asyncio.to_thread(render_page_to_image, job.filepath, pn))
+                    for pn in batch_page_nums
+                ]
                 results = await vision_ocr_batch(batch)
                 for (pn, _img), result in zip(batch, results, strict=True):
                     raw_html = result.get("html_text", f"<pre>{result['text']}</pre>")
-                    enriched_html = _enrich_html_with_images(job.job_id, pn, job.filepath, raw_html, extract_images)
+                    enriched_html = await asyncio.to_thread(
+                        _enrich_html_with_images, job.job_id, pn, job.filepath, raw_html, extract_images
+                    )
                     
                     await job_manager.update_page(
                         job.job_id,
@@ -705,7 +747,7 @@ async def _process_pages(job: Job, pages: list[int], force_method: str = None, e
                         time_taken=result["time_taken"],
                     )
             except Exception as e:
-                for pn, _ in batch:
+                for pn in batch_page_nums:
                     await job_manager.update_page(
                         job.job_id,
                         pn,
@@ -761,7 +803,10 @@ async def get_thumbnail(
     if not filepath:
         raise HTTPException(404, "Job not found")
 
-    png_bytes = get_page_thumbnail(filepath, page_num, width)
+    try:
+        png_bytes = await asyncio.to_thread(get_page_thumbnail, filepath, page_num, width)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
     return Response(content=png_bytes, media_type="image/png")
 
 
@@ -824,11 +869,12 @@ async def download_results(
             headers={"Content-Disposition": f"attachment; filename*=utf-8''{filename_encoded}"},
         )
     elif export_format == "html":
+        safe_title = html.escape(filename)
         html_parts = [
             '<!DOCTYPE html>',
             '<html lang="vi">',
             '<head>',
-            f'<title>OCR: {filename}</title>',
+            f'<title>OCR: {safe_title}</title>',
             '<meta charset="utf-8">',
             '<style>',
             'body { font-family: Georgia, serif; max-width: 900px; margin: 0 auto; padding: 20px; background: #fafafa; color: #333; }',
@@ -842,7 +888,7 @@ async def download_results(
             '</style>',
             '</head>',
             '<body>',
-            f'<h1>📄 {filename}</h1>',
+            f'<h1>📄 {safe_title}</h1>',
         ]
         for num in sorted(pages.keys(), key=int):
             p = pages[num]
@@ -938,8 +984,9 @@ async def download_results(
             headers={"Content-Disposition": f"attachment; filename*=utf-8''{filename_encoded}"},
         )
     elif export_format in {"pdf", "translated_pdf"}:
-        job_filepath = data.get("filepath", "")
-        output_pdf = Path(job_filepath).parent / f"translated_{filename}"
+        job_obj = job_manager.get_job(job_id)
+        base_dir = Path(job_obj.filepath).parent if job_obj and job_obj.filepath else UPLOAD_DIR
+        output_pdf = _get_translated_pdf_path(job_id, base_dir, filename, for_read=True)
         if output_pdf.exists():
             filename_encoded = urllib.parse.quote(f"translated_{filename}")
             return FileResponse(
@@ -1012,6 +1059,16 @@ def _html_to_markdown(html: str) -> str:
 
 
 # ── Book Translation Engine (AegisTrans Layout & Image Preservation) ──────
+def _get_translated_pdf_path(job_id: str, base_dir: Path, filename: str, *, for_read: bool = False) -> Path:
+    """Return job-scoped translated PDF path, with legacy fallback on reads."""
+    scoped = base_dir / f"translated_{job_id}_{filename}"
+    if for_read and not scoped.exists():
+        legacy = base_dir / f"translated_{filename}"
+        if legacy.exists():
+            return legacy
+    return scoped
+
+
 async def _process_translation_task(
     job: Job,
     mode: str,
@@ -1019,8 +1076,8 @@ async def _process_translation_task(
     model: str | None,
     selected_pages: list[int],
 ):
-    output_dir = Path(job.filepath).parent
-    output_pdf = output_dir / f"translated_{job.filename}"
+    output_dir = Path(job.filepath).parent if job.filepath else UPLOAD_DIR
+    output_pdf = _get_translated_pdf_path(job.job_id, output_dir, job.filename)
 
     async def progress_cb(current: int, total: int, msg: str):
         job.status = JobStatus.PROCESSING
@@ -1036,15 +1093,16 @@ async def _process_translation_task(
 
     try:
         page_indices = [p - 1 for p in selected_pages]
-        res = await translate_pdf_book(
-            input_pdf_path=job.filepath,
-            output_pdf_path=output_pdf,
-            mode=mode,
-            glossary_profile=glossary_profile,
-            model=model,
-            pages=page_indices,
-            progress_callback=progress_cb,
-        )
+        async with _job_semaphore:
+            res = await translate_pdf_book(
+                input_pdf_path=job.filepath,
+                output_pdf_path=output_pdf,
+                mode=mode,
+                glossary_profile=glossary_profile,
+                model=model,
+                pages=page_indices,
+                progress_callback=progress_cb,
+            )
         job.status = JobStatus.COMPLETED
         job.completed_at = time.time()
         job_manager.persist_job(job.job_id)
@@ -1116,7 +1174,7 @@ async def start_book_translation(
         "job_id": job_id,
         "mode": effective_mode,
         "glossary_profile": effective_profile,
-        "model": effective_model or os.getenv("SMART_PDF_GPT_MODEL", "gpt-luna"),
+        "model": effective_model or os.getenv("SMART_PDF_GPT_MODEL", "image-vision"),
         "selected_pages": selected,
         "total_selected": len(selected),
     }
@@ -1134,7 +1192,8 @@ async def download_translated_pdf_file(
     if not job:
         raise HTTPException(404, "Job not found")
 
-    output_pdf = Path(job.filepath).parent / f"translated_{job.filename}"
+    base_dir = Path(job.filepath).parent if job.filepath else UPLOAD_DIR
+    output_pdf = _get_translated_pdf_path(job.job_id, base_dir, job.filename, for_read=True)
     if not output_pdf.exists():
         raise HTTPException(404, "Translated PDF not found or still processing")
 
@@ -1228,6 +1287,8 @@ async def websocket_endpoint(websocket: WebSocket, job_id: str):
             # Keep connection alive, wait for client messages
             await websocket.receive_text()
     except WebSocketDisconnect:
+        pass
+    finally:
         await job_manager.remove_websocket(job_id, websocket)
 
 
@@ -1304,7 +1365,7 @@ async def simple_ocr_submit(
         output.write(content)
 
     try:
-        analysis = analyze_pdf(str(filepath))
+        analysis = await asyncio.to_thread(analyze_pdf, str(filepath))
         if analysis.total_pages > MAX_PDF_PAGES:
             raise ValueError(f"PDF has {analysis.total_pages} pages; maximum is {MAX_PDF_PAGES}")
     except Exception as exc:
@@ -1390,68 +1451,73 @@ async def _api_ocr_process(
         save_api_job(job_id, job)
 
     try:
-        vision_pages = []
+        vision_page_nums = []
         for page_num in selected:
             page_info = next((page for page in analysis.pages if page.page_num == page_num), None)
             classification = page_info.classification if page_info else "scan_complex"
 
             if classification == "digital" and force != "vision":
-                text = extract_page_text(filepath, page_num)
-                record_page(
+                text = await asyncio.to_thread(extract_page_text, filepath, page_num)
+                await asyncio.to_thread(
+                    record_page,
                     page_num,
                     {"method": "digital", "confidence": 100.0, "text": text},
                 )
                 continue
 
             if force == "tesseract":
-                image = render_page_to_image(filepath, page_num)
-                record_page(
-                    page_num,
-                    await smart_ocr(image, classification, force_method="tesseract"),
-                )
+                image = await asyncio.to_thread(render_page_to_image, filepath, page_num)
+                result = await smart_ocr(image, classification, force_method="tesseract")
+                await asyncio.to_thread(record_page, page_num, result)
                 continue
 
             if classification == "scan_simple" and force != "vision":
-                image = render_page_to_image(filepath, page_num)
-                record_page(page_num, await smart_ocr(image, classification, force_method=None))
+                image = await asyncio.to_thread(render_page_to_image, filepath, page_num)
+                result = await smart_ocr(image, classification, force_method=None)
+                await asyncio.to_thread(record_page, page_num, result)
                 continue
 
-            vision_pages.append((page_num, render_page_to_image(filepath, page_num)))
+            vision_page_nums.append(page_num)
 
-        if vision_pages:
+        if vision_page_nums:
             batches = [
-                vision_pages[index:index + BATCH_SIZE]
-                for index in range(0, len(vision_pages), BATCH_SIZE)
+                vision_page_nums[index:index + BATCH_SIZE]
+                for index in range(0, len(vision_page_nums), BATCH_SIZE)
             ]
             logger.info(
                 "API job %s: %s vision pages in %s batches (parallel=%s)",
                 job_id,
-                len(vision_pages),
+                len(vision_page_nums),
                 len(batches),
                 PARALLEL_BATCHES,
             )
 
-            async def run_batch(batch):
+            async def run_batch(batch_page_nums):
+                batch = [
+                    (page_num, await asyncio.to_thread(render_page_to_image, filepath, page_num))
+                    for page_num in batch_page_nums
+                ]
                 results = await vision_ocr_batch(batch)
                 for (page_num, _image), result in zip(batch, results, strict=True):
-                    record_page(page_num, result)
+                    await asyncio.to_thread(record_page, page_num, result)
 
             for wave_start in range(0, len(batches), PARALLEL_BATCHES):
                 wave = batches[wave_start:wave_start + PARALLEL_BATCHES]
                 await asyncio.gather(*(run_batch(batch) for batch in wave))
 
         page_results = [page_results_map[page] for page in selected if page in page_results_map]
+        safe_title = html.escape(filename)
         html_parts = [
             "<!DOCTYPE html>",
             '<html lang="vi"><head>',
-            f"<title>OCR: {filename}</title>",
+            f"<title>OCR: {safe_title}</title>",
             '<meta charset="utf-8">',
             "<style>body{font-family:Georgia,serif;max-width:900px;margin:0 auto;padding:20px;background:#fafafa;color:#333}"
             ".page{background:white;padding:30px;margin:20px 0;border:1px solid #ddd}"
             ".page-header{border-bottom:2px solid #eee;padding-bottom:8px;margin-bottom:16px;color:#888}"
             "table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:6px 10px}</style>",
             "</head><body>",
-            f"<h1>📄 {filename}</h1>",
+            f"<h1>📄 {safe_title}</h1>",
             f'<p style="color:#888">Pages: {len(page_results)} | Method: {method}</p>',
         ]
         for result in page_results:
@@ -1465,7 +1531,11 @@ async def _api_ocr_process(
             )
         html_parts.append("</body></html>")
         html_content = "\n".join(html_parts)
-        job["html_result"] = inline_base64_images(html_content, job_id) if extract_images else html_content
+        job["html_result"] = (
+            await asyncio.to_thread(inline_base64_images, html_content, job_id)
+            if extract_images
+            else html_content
+        )
         _finish_api_record(job, "completed")
     except asyncio.CancelledError:
         _finish_api_record(
@@ -1479,6 +1549,7 @@ async def _api_ocr_process(
         logger.exception("API OCR job %s failed", job_id)
     finally:
         Path(filepath).unlink(missing_ok=True)
+        shutil.rmtree(UPLOAD_DIR / "extracted_images" / job_id, ignore_errors=True)
         job["filepath"] = ""
         save_api_job(job_id, job)
 
@@ -1568,7 +1639,7 @@ async def _process_batch_task(batch_id: str, saved_files: list, method: str):
         for filepath, filename in saved_files:
             item_finished = False
             try:
-                analysis = analyze_pdf(filepath)
+                analysis = await asyncio.to_thread(analyze_pdf, filepath)
                 if analysis.total_pages > MAX_PDF_PAGES:
                     raise ValueError(
                         f"PDF has {analysis.total_pages} pages; maximum is {MAX_PDF_PAGES}"
@@ -1702,7 +1773,7 @@ async def pdf_metadata_endpoint(
     try:
         with open(filepath, "wb") as f:
             f.write(content)
-        meta = extract_pdf_metadata(str(filepath))
+        meta = await asyncio.to_thread(extract_pdf_metadata, str(filepath))
         return {
             "status": "ok",
             "filename": filename,

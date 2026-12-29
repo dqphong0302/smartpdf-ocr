@@ -356,3 +356,9 @@ pnpm --dir mcp-server audit --audit-level high
 ## License
 
 Released under the [MIT License](LICENSE).
+
+## Khóa ứng dụng riêng (2026-11-07)
+
+Backend hỗ trợ khóa `spk_` có thể thu hồi riêng, lưu hash SHA-256 trong `client_api_keys`. Chỉ cho phép upload, OCR và đọc job thuộc khóa thông qua UI OCR API; không cấp quyền quản trị/v1/master. `client_job_owners` giữ quyền sở hữu bền vững; `save_job` dùng UPSERT để không xóa owner và kết quả trang khi cập nhật. Giới hạn mỗi khóa: 100 uploads/24h, 150 trang/tài liệu, 1500 trang upload/24h.
+
+Khởi tạo bằng `client_keys.register_key_hash(label, sha256_digest)` trong môi trường quản trị server; tạo/lưu raw key ở cấu hình riêng tư của client, chỉ chuyển digest khi đăng ký. Thu hồi bằng `enabled=0`; không thay master key. Không in raw key vào log/note/terminal. Khóa ứng dụng không được dùng như phiên admin. Kiểm thử độc lập: `python -m unittest discover -s backend/tests -p test_client_keys_standalone.py -v` (cần môi trường backend dependencies, không cần OCR/provider).
