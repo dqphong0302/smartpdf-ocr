@@ -1,5 +1,4 @@
 """Run with python -m unittest; no OCR models, paid providers or production data."""
-import asyncio
 import hashlib
 import tempfile
 import time
@@ -7,10 +6,10 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-import httpx
-from fastapi import FastAPI, Request
-import database
 import client_keys
+import database
+import httpx
+from fastapi import FastAPI, HTTPException, Request
 
 
 class ClientKeyTests(unittest.IsolatedAsyncioTestCase):
@@ -81,7 +80,7 @@ class ClientKeyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_page_budget_and_hash_only_storage(self):
         fake=SimpleNamespace(state=SimpleNamespace(ocr_client_key=self.key_id))
-        with self.assertRaises(Exception):
+        with self.assertRaises(HTTPException):
             client_keys.reserve_pages(fake,'own-job',151)
         with database._get_conn() as db:
             row=db.execute('SELECT * FROM client_api_keys WHERE id=?',(self.key_id,)).fetchone()

@@ -20,8 +20,9 @@ import logging
 import os
 import re
 import time
+from collections.abc import Callable, Coroutine
 from pathlib import Path
-from typing import Any, Callable, Coroutine
+from typing import Any
 
 import fitz  # PyMuPDF
 import httpx
@@ -105,7 +106,7 @@ class DomainGlossaryManager:
         # 1. Load JSON files
         for f in self.glossaries_dir.glob("*.json"):
             try:
-                with open(f, "r", encoding="utf-8") as fp:
+                with open(f, encoding="utf-8") as fp:
                     data = json.load(fp)
                     if isinstance(data, dict):
                         self._cache[f.stem.lower()] = {k.lower().strip(): v.strip() for k, v in data.items()}
@@ -117,7 +118,7 @@ class DomainGlossaryManager:
         for f in self.glossaries_dir.glob("*.jsonl"):
             try:
                 entries: dict[str, str] = {}
-                with open(f, "r", encoding="utf-8") as fp:
+                with open(f, encoding="utf-8") as fp:
                     for line in fp:
                         line = line.strip()
                         if not line:
@@ -142,7 +143,7 @@ class DomainGlossaryManager:
             try:
                 import csv
                 entries = {}
-                with open(f, "r", encoding="utf-8") as fp:
+                with open(f, encoding="utf-8") as fp:
                     reader = csv.reader(fp)
                     for row in reader:
                         if len(row) >= 2 and row[0].strip() and row[1].strip():
@@ -732,7 +733,7 @@ def _typeset_page_blocks(
     page.apply_redactions()
 
     # 2. Insert translated text into exact bounding boxes with anti-overflow scaling
-    for b, trans_text in zip(blocks, translated_texts):
+    for b, trans_text in zip(blocks, translated_texts, strict=False):
         rect = fitz.Rect(b["rect"])
         fontsize = b["fontsize"]
         align = b.get("align", fitz.TEXT_ALIGN_LEFT)

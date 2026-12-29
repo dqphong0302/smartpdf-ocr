@@ -324,7 +324,7 @@ def extract_pdf_metadata(filepath: str) -> dict:
     title = meta.get("title") or ""
     if not title or len(title.strip()) < 5:
         # Fallback to the first non-empty lines on page 1
-        lines = [l.strip() for l in first_pages_text.split("\n") if len(l.strip()) > 5]
+        lines = [line.strip() for line in first_pages_text.split("\n") if len(line.strip()) > 5]
         if lines:
             title = lines[0]
 
