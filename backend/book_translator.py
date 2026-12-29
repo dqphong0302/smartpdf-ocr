@@ -418,7 +418,7 @@ async def translate_text_blocks(
 
     base_url, api_key, default_model = get_llm_config()
     primary_model = custom_model or default_model
-    fallback_model = os.getenv("SMART_PDF_FALLBACK_MODEL", "model-chinh")
+    fallback_model = os.getenv("SMART_PDF_FALLBACK_MODEL", "image-vision")
 
     models_to_try = [primary_model]
     if fallback_model and fallback_model != primary_model:
