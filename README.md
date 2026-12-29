@@ -139,6 +139,7 @@ secret manager.
 | `OPENAI_BASE_URL` | Base URL of an OpenAI-compatible `/v1` endpoint |
 | `OPENAI_API_KEY` | Private Vision credential; leave unset for local-only use |
 | `VISION_MODEL` | Vision-capable model exposed by the configured gateway |
+| `SMART_PDF_FALLBACK_MODEL` | Model used when the main translation model fails (default `image-vision`); the API key must be allowed to use it |
 | `BATCH_SIZE` | Pages sent in one Vision request |
 | `PARALLEL_BATCHES` | Maximum concurrent Vision batches |
 | `MAX_TESSERACT_WORKERS` | Maximum concurrent local OCR workers |
